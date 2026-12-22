@@ -11,7 +11,7 @@ const MessageHandler = require("./MessageHandler");
 const logger = require('./logger');
 const serverStartTime = Date.now();
 
-const thisServerVersion = '62';
+const thisServerVersion = '63';
 let serverVersion = '0';
 let phpSocketDataObj = {};
 

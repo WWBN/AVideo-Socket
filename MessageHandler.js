@@ -30,7 +30,7 @@ class MessageHandler {
         this.itemsToCheck = [
             { parameter: 'clientsLoggedConnections', index: 'users_id', class_prefix: 'clientsLoggedConnections_' },
             { parameter: 'clientsInVideos', index: 'videos_id', class_prefix: 'total_on_videos_id_' },
-            { parameter: 'clientsInLives', index: 'live_key_servers_id', class_prefix: 'total_on_live_' },
+            { parameter: 'clientsInLives', index: 'live_counter_key', class_prefix: 'total_on_live_' },
             { parameter: 'clientsInLivesLinks', index: 'liveLink', class_prefix: 'total_on_live_links_id_' },
             { parameter: 'clientsInChatsRooms', index: 'room_users_id', class_prefix: '' }
         ];
@@ -181,6 +181,7 @@ class MessageHandler {
             live_key: clientData.live_key?.key || "",
             live_servers_id: clientData.live_key?.live_servers_id || 0,
             live_key_servers_id: `${clientData.live_key?.key || ""}_${clientData.live_key?.live_servers_id || 0}`,
+            live_counter_key: MessageHandler.getLiveCounterKey(clientData.live_key),
             selfURI: clientData.selfURI,
             yptDeviceId: clientData.yptDeviceId || "",
             connectedAt: Date.now(),
@@ -619,12 +620,38 @@ class MessageHandler {
             };
             msg.users_id = clientInfo.users_id || 0;
             msg.videos_id = clientInfo.videos_id || 0;
-            msg.live_key = clientInfo.live_key || "";
+            // On connect live_key is a string, after onMessage it is the token object.
+            // Only project public fields. Never mutate the token or the same-live routing index.
+            const live = typeof clientInfo.live_key === 'object' ? clientInfo.live_key : clientInfo.DecryptedInfo?.live_key;
+            msg.live_key = "";
+            if (live?.key) {
+                msg.live_key = { live_servers_id: Number(live.live_servers_id) || 0 };
+                if (typeof live.socket_id === 'string' && /^[a-f0-9]{64}$/.test(live.socket_id)) {
+                    msg.live_key.socket_id = live.socket_id;
+                }
+            }
             msg.isAdmin = clientInfo.isAdmin || false;
             msg.resourceId = clientInfo.id || null;
             msg.ResourceID = clientInfo.id || null;
         }
         return msg;
+    }
+
+    /**
+     * Counter names reach every client. The Streamer puts an HMAC of the transmission key in the token
+     * (live_key.socket_id, GHSA-g47w-frrc-8xr7); tokens from older Streamers keep the raw key.
+     * live_key_servers_id stays raw because msgToAllSameLive() looks viewers up by key.
+     */
+    static getLiveCounterKey(live_key) {
+        const key = live_key?.key || "";
+        const servers_id = live_key?.live_servers_id || 0;
+        const socket_id = live_key?.socket_id;
+        // An explicit empty id means signing failed. Only legacy tokens need the old index.
+        if (socket_id === '') return '';
+        if (key && typeof socket_id === 'string' && /^[a-f0-9]{64}$/.test(socket_id)) {
+            return `${socket_id}_${servers_id}`;
+        }
+        return `${key}_${servers_id}`;
     }
 
     humanFileSize(bytes) {
