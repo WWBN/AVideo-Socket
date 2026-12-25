@@ -72,12 +72,12 @@ test('timeout fails stuck and expired requests without hanging callbacks', async
     await new Promise(resolve => setTimeout(resolve, 160)); assert.equal(completed, 2); w.close();
 });
 
-function handler() {
+function handler(extra = {}) {
     const auth = [];
     const intervals = [];
     const log = new Proxy({}, { get: () => () => {} });
     const Handler = load('MessageHandler.js', { './PHPWorker': class {}, './logger': log,
-        './SocketMessageType': require('../SocketMessageType') }, { setInterval: fn => intervals.push(fn) });
+        './SocketMessageType': require('../SocketMessageType') }, { setInterval: fn => intervals.push(fn), ...extra });
     const h = new Handler({}, { serverVersion: 'test' }, 'test', { send: (action, params, cb) => auth.push(cb) });
     const listeners = {}; const emitted = [];
     const s = { id: 's1', handshake: { query: { webSocketToken: 'token' } },
@@ -108,10 +108,123 @@ test('invalid authentication never routes queued messages or joins online client
     listeners.message({ webSocketToken: 'token' }); auth[0](null, new Error('timeout'));
     assert.equal(delivered, 0); assert.equal(h.clients.size, 0); assert.equal(s.yptQueue.length, 0);
 });
+test('presence uses the PHP-validated selfURI and ignores handshake URL overrides', () => {
+    const { h, s, auth } = handler();
+    const selfURI = 'https://example.test/chat?room_users_id=5#chat';
+    s.handshake.query.webSocketSelfURI = 'https://example.test/other';
+    h.onConnection(s);
+    auth[0]({ from_users_id: 1, selfURI });
+    assert.equal(h.clients.get(s.id).selfURI, selfURI);
+    assert.equal(h.getUsersInfo().users_id_online[0].selfURI, selfURI);
+});
 test('concurrent token lookups share one PHP request', () => {
     const { h, auth } = handler(); let callbacks = 0;
     for (let i = 0; i < 50; i++) h.getDecryptedInfo('same', () => callbacks++);
     assert.equal(auth.length, 1); auth[0]({ from_users_id: 1 }); assert.equal(callbacks, 50);
+});
+test('admin token validation returns to PHP instead of using the five-minute cache', () => {
+    const { h, auth } = handler();
+    let result;
+    h.getDecryptedInfo('admin', value => { result = value; });
+    auth[0]({ from_users_id: 1, isAdmin: true });
+    assert.equal(result.isAdmin, true);
+    // PHP can reject this same token on the next request when its lifetime has ended.
+    h.getDecryptedInfo('admin', value => { result = value; });
+    assert.equal(auth.length, 2);
+    auth[1](false);
+    assert.equal(result, false);
+});
+test('ordinary token validation retains its five-minute cache', () => {
+    const { h, auth } = handler();
+    const info = { from_users_id: 2, isAdmin: false };
+    h.getDecryptedInfo('ordinary', () => {});
+    auth[0](info);
+    let result;
+    h.getDecryptedInfo('ordinary', value => { result = value; });
+    assert.equal(auth.length, 1);
+    assert.equal(result, info);
+});
+test('a silent admin connection closes at its validated deadline', () => {
+    const timers = new Map(); let next = 0;
+    const { h, s, auth } = handler({ Date: { now: () => 1000000 },
+        setTimeout: (fn, delay) => { const id = ++next; timers.set(id, { fn, delay }); return id; },
+        clearTimeout: id => timers.delete(id) });
+    h.onConnection(s);
+    auth[0]({ from_users_id: 1, isAdmin: true, socketTokenExpiresAt: 1060 });
+    assert.equal(h.clients.size, 1);
+    assert.equal(timers.get(1).delay, 61000);
+    timers.get(1).fn();
+    assert.equal(h.clients.size, 0);
+    assert.equal(timers.size, 0);
+});
+test('only a fresh admin token can extend an existing admin connection', () => {
+    const timers = new Map(); let next = 0;
+    const { h, s, auth } = handler({ Date: { now: () => 1000000 },
+        setTimeout: (fn, delay) => { const id = ++next; timers.set(id, { fn, delay }); return id; },
+        clearTimeout: id => timers.delete(id) });
+    h.onConnection(s);
+    auth[0]({ from_users_id: 1, isAdmin: true, socketTokenExpiresAt: 1060 });
+    h.processIncomingMessage = () => {};
+    h.onMessage(s, { webSocketToken: 'ordinary' });
+    auth[1]({ from_users_id: 2, isAdmin: false });
+    h.onMessage(s, { webSocketToken: 'ordinary' }); // Cache hit.
+    assert.equal(auth.length, 2);
+    assert.equal(timers.size, 1);
+    assert.equal(timers.get(1).delay, 61000);
+    h.onMessage(s, { webSocketToken: 'renewed-admin' });
+    auth[2]({ from_users_id: 1, isAdmin: true, socketTokenExpiresAt: 1120 });
+    assert.equal(timers.has(1), false);
+    assert.equal(timers.get(2).delay, 121000);
+});
+test('an admin sender that disconnected before validation leaves no timer behind', async () => {
+    const timers = new Map(); let next = 0; let delivered = 0;
+    const { h, s, listeners, auth } = handler({
+        setTimeout: (fn, delay) => { const id = ++next; timers.set(id, { fn, delay }); return id; },
+        clearTimeout: id => timers.delete(id) });
+    const info = { from_users_id: 1, isAdmin: true, socketTokenExpiresAt: Math.floor(Date.now() / 1000) + 43200 };
+    h.processIncomingMessage = () => delivered++;
+    h.onConnection(s);
+    listeners.message({ webSocketToken: 'token' }); listeners.disconnect('transport close');
+    auth[0](info); auth[1](info); await tick();
+    assert.equal(delivered, 1);
+    assert.equal(timers.size, 0);
+});
+test('reconnect keeps only the new admin timer when old message validation completes late', () => {
+    const timers = new Map();
+    const { h, s, listeners, auth } = handler({ Date: { now: () => 1000000 },
+        setTimeout: (fn, delay) => { timers.set(fn, delay); return fn; },
+        clearTimeout: fn => timers.delete(fn) });
+    const info = { from_users_id: 1, isAdmin: true, socketTokenExpiresAt: 1060 };
+    h.onConnection(s);
+    auth[0](info);
+    assert.equal(timers.size, 1);
+    listeners.message({ webSocketToken: 'token', msg: 'accepted' });
+    listeners.disconnect('transport close');
+    assert.equal(timers.size, 0);
+
+    const next = new EventEmitter();
+    next.id = 's2';
+    next.handshake = { query: { webSocketToken: 'renewed' } };
+    next.join = () => {};
+    next.disconnect = () => next.emit('disconnect', 'closed');
+    h.onConnection(next);
+    auth[2]({ ...info, socketTokenExpiresAt: 1120 });
+    const activeTimer = next.yptAdminTimer;
+    auth[1](info);
+    assert.equal(timers.size, 1);
+    assert.equal(timers.get(activeTimer), 121000);
+    assert.equal(h.msgToAllQueue.at(-1).msg, 'accepted');
+    activeTimer();
+    assert.equal(timers.size, 0);
+    assert.equal(h.clients.size, 0);
+});
+test('ordinary and anonymous connections have no admin expiry timer', () => {
+    for (const from_users_id of [0, 2]) {
+        const { h, s, auth } = handler({ setTimeout: () => { throw Error('Unexpected admin timer'); } });
+        h.onConnection(s);
+        auth[0]({ from_users_id, isAdmin: false });
+        assert.equal(h.clients.size, 1);
+    }
 });
 test('cache hits avoid full scans and expired tokens are still rejected immediately', () => {
     const { h } = handler();
@@ -177,6 +290,18 @@ test('numeric and string user IDs deliver equally without changing special desti
     for (const id of [7, '7', '007']) h.msgToUsers_id({}, id);
     for (const id of [-1, '-1', false, null, '', '7invalid', 7.5]) h.msgToUsers_id({}, id);
     assert.equal(received.length, 3);
+});
+
+test('minimal Send Viewers messages use the explicit broadcast destination without a live key', () => {
+    const { h, s } = handler();
+    s.clientInfo = { id: s.id, users_id: 1 };
+    h.msgToAllSameLive = () => assert.fail('Explicit broadcast must not require a live key');
+    const redirectLive = { viewerUrl: 'https://example.invalid/next', customMessage: 'Watch next',
+        users_id: 9, live_servers_id: 3, row: { users_id: 9 } };
+    h.processIncomingMessage(s, { to_users_id: 0, callback: 'redirectLive', json: { redirectLive } });
+    assert.equal(h.msgToAllQueue.length, 1);
+    assert.equal(h.msgToAllQueue[0].json.redirectLive, redirectLive);
+    assert.equal('live_key' in h.msgToAllQueue[0].json.redirectLive, false);
 });
 
 test('literal percent signs and malformed escapes cannot crash connection setup', () => {

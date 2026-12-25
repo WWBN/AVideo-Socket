@@ -2,6 +2,9 @@ const { Server } = require("socket.io");
 const PHPWorker = require("./PHPWorker");
 const SocketMessageType = require("./SocketMessageType");
 const logger = require('./logger');
+
+const RELAYED_TOKEN_MARKER = 'relayed';
+
 class MessageHandler {
     constructor(io, socketDataObj, thisServerVersion, phpWorker = null) {
         this.io = io;
@@ -145,6 +148,8 @@ class MessageHandler {
     }
 
     setCachedDecryptedInfo(token, clientData) {
+        // Only PHP can read the encrypted deadline; admin tokens must be checked on every use.
+        if (clientData.isAdmin) return;
         this.cleanupOldCache();
         const now = Date.now();
         this.decryptedInfoCache?.set(token, {
@@ -198,6 +203,7 @@ class MessageHandler {
             this.drainMessages(socket);
             return;
         }
+        this.refreshAdminTimeout(socket, clientData);
         this.clients.set(socket.id, clientInfo);
         this.indexClient(clientInfo);
         this.updateCounters(clientInfo, +1);
@@ -221,6 +227,18 @@ class MessageHandler {
             return false;
         }
         return true;
+    }
+
+    refreshAdminTimeout(socket, clientData) {
+        // PHP senders may disconnect before their message is validated; onDisconnect already ran, so a
+        // timer created now would keep the closed socket in memory until the token deadline.
+        if (socket.yptDisconnected) return;
+        // Ordinary tokens cannot renew a connection's existing admin authorization.
+        if (!clientData.isAdmin || !clientData.socketTokenExpiresAt) return;
+        clearTimeout(socket.yptAdminTimer);
+        const delay = Math.max(0, (Number(clientData.socketTokenExpiresAt) + 1) * 1000 - Date.now());
+        socket.yptAdminTimer = setTimeout(() => socket.disconnect(true), delay);
+        socket.yptAdminTimer.unref?.();
     }
 
     /**
@@ -319,6 +337,7 @@ class MessageHandler {
                         return;
                     }
                     socket.clientInfo = { ...socket.clientInfo, ...clientData };
+                    this.refreshAdminTimeout(socket, clientData);
                     this.processIncomingMessage(socket, message);
                 } catch (processingError) {
                     console.error('Error routing socket message:', processingError.message);
@@ -343,6 +362,16 @@ class MessageHandler {
         // the sender and must not replace that destination before routing.
         const destinationResourceId = message.resourceId;
         message = this.addMetadataToMessage(message, socket);
+        // The token was already validated and must not reach other clients. Keep a non-empty marker:
+        // script.js uses this field to tell relayed client messages from server-built ones.
+        message.webSocketToken = RELAYED_TOKEN_MARKER;
+        // script.js applies the online list and the counters without checking that field; only the server sets them.
+        delete message.users_id_online;
+        // script.js can unwrap multiple UNDEFINED messages. Follow only the msg chain.
+        for (let nested = message.msg; nested && typeof nested === 'object'; nested = nested.msg) {
+            if (nested.webSocketToken) nested.webSocketToken = RELAYED_TOKEN_MARKER;
+            delete nested.autoUpdateOnHTML;
+        }
         const clientData = socket.clientInfo;
 
         // Handle TESTING message type - echo back to sender
@@ -553,6 +582,10 @@ class MessageHandler {
                     users_id: userID,
                     resourceId: client.id,
                     identification: client.user_name,
+                    // SECURITY REVIEW (2026-12-03, GHSA-8372-493j-w5px): this public list reaches anonymous clients.
+                    // AVideo removes app login and password recovery parameters from selfURI when issuing/validating
+                    // the token (removeSocketSelfURICredentials()); the page/title presence stays because AVideo's
+                    // debugAllUsersSocket option shows it to non-admins. Removing it is a product decision.
                     selfURI: client.selfURI,
                     page_title: client.page_title || ""
                 };
@@ -601,39 +634,24 @@ class MessageHandler {
         msg.webSocketServerVersion = `${this.socketDataObj.serverVersion}.${this.thisServerVersion}`;
 
         const clientInfo = socket?.clientInfo || {};
-        if (msg.type === 'MSG_BATCH') {
-            const totals = this.cachedTotals || this.getTotals();
-            const usedBytes = process.memoryUsage().heapUsed;
-            const usedHuman = this.humanFileSize(usedBytes);
-            const { users_id_online } = this.cachedUsersInfo || this.getUsersInfo();
-
-            msg.users_id_online = users_id_online;
-            msg.autoUpdateOnHTML = {
-                ...totals,
-                socket_mem: usedHuman,
-                webSocketServerVersion: msg.webSocketServerVersion,
-            };
-            // Note: users_uri is not included here anymore, it is sent only in adminMsg inside startPeriodicBroadcast
-        } else {
-            msg.autoUpdateOnHTML = {
-                socket_resourceId: clientInfo.id || null,
-            };
-            msg.users_id = clientInfo.users_id || 0;
-            msg.videos_id = clientInfo.videos_id || 0;
-            // On connect live_key is a string, after onMessage it is the token object.
-            // Only project public fields. Never mutate the token or the same-live routing index.
-            const live = typeof clientInfo.live_key === 'object' ? clientInfo.live_key : clientInfo.DecryptedInfo?.live_key;
-            msg.live_key = "";
-            if (live?.key) {
-                msg.live_key = { live_servers_id: Number(live.live_servers_id) || 0 };
-                if (typeof live.socket_id === 'string' && /^[a-f0-9]{64}$/.test(live.socket_id)) {
-                    msg.live_key.socket_id = live.socket_id;
-                }
+        msg.autoUpdateOnHTML = {
+            socket_resourceId: clientInfo.id || null,
+        };
+        msg.users_id = clientInfo.users_id || 0;
+        msg.videos_id = clientInfo.videos_id || 0;
+        // On connect live_key is a string, after onMessage it is the token object.
+        // Only project public fields. Never mutate the token or the same-live routing index.
+        const live = typeof clientInfo.live_key === 'object' ? clientInfo.live_key : clientInfo.DecryptedInfo?.live_key;
+        msg.live_key = "";
+        if (live?.key) {
+            msg.live_key = { live_servers_id: Number(live.live_servers_id) || 0 };
+            if (typeof live.socket_id === 'string' && /^[a-f0-9]{64}$/.test(live.socket_id)) {
+                msg.live_key.socket_id = live.socket_id;
             }
-            msg.isAdmin = clientInfo.isAdmin || false;
-            msg.resourceId = clientInfo.id || null;
-            msg.ResourceID = clientInfo.id || null;
         }
+        msg.isAdmin = clientInfo.isAdmin || false;
+        msg.resourceId = clientInfo.id || null;
+        msg.ResourceID = clientInfo.id || null;
         return msg;
     }
 
@@ -679,6 +697,9 @@ class MessageHandler {
             if (!class_prefix) return;
             for (const key in target) {
                 if (!key || key === '_0' || key === '_') continue;
+                // Names come from request values in the sender's token and script.js uses them as jQuery class
+                // selectors: "1, body" would overwrite the page and "1(" would stop the counters of every client.
+                if (!/^[\w\u0080-\uffff-]+$/.test(key)) continue;
                 const index = `${class_prefix}${key}`;
                 totals[index] = target[key];
             }
@@ -712,6 +733,7 @@ class MessageHandler {
 
 
     onDisconnect(socket, reason) {
+        clearTimeout(socket.yptAdminTimer);
         const disconnectedClient = this.clients.get(socket.id);
         if (!disconnectedClient) return;
         this.clients.delete(socket.id);
